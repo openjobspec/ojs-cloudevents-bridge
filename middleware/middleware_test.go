@@ -134,3 +134,4 @@ func TestCloudEventInterceptor_UnmappableType(t *testing.T) {
 		t.Errorf("status = %d, want %d", rec.Code, http.StatusBadRequest)
 	}
 }
+
