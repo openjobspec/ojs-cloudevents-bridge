@@ -191,3 +191,4 @@ func resolveJobType(ceType string, cfg config) (string, error) {
 
 	return "", fmt.Errorf("bridge: cannot resolve OJS job type from CloudEvent type %q (no mapping and no recognized prefix)", ceType)
 }
+
