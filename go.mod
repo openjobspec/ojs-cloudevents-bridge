@@ -1,6 +1,6 @@
 module github.com/openjobspec/ojs-cloudevents-bridge
 
-go 1.24.0
+go 1.24
 
 require (
 	github.com/cloudevents/sdk-go/v2 v2.15.2
