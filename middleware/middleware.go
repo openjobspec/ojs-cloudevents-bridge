@@ -124,3 +124,4 @@ func (r *responseRecorder) WriteHeader(code int) {
 func (r *responseRecorder) Write(b []byte) (int, error) {
 	return r.body.Write(b)
 }
+
