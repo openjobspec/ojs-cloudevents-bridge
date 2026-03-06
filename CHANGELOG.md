@@ -14,3 +14,4 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Added
 - Initial CloudEvents bridge release candidate with bidirectional CloudEvents ↔ OJS job mapping and middleware support.
+
