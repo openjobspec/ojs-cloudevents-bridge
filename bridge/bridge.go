@@ -36,11 +36,17 @@ type EnqueueRequest struct {
 // Option configures the bridge behavior.
 type Option func(*config)
 
+// FilterFunc determines whether an event should be bridged.
+// Return true to include the event, false to skip it.
+type FilterFunc func(eventType string) bool
+
 type config struct {
 	source     string
 	typePrefix string
 	// typeMap maps CloudEvent types to OJS job types for trigger mode.
 	typeMap map[string]string
+	// filter controls which events are bridged. nil means bridge all.
+	filter FilterFunc
 }
 
 func defaults() config {
@@ -63,6 +69,23 @@ func WithTypePrefix(prefix string) Option {
 // WithTypeMap sets an explicit CloudEvent type → OJS job type mapping table.
 func WithTypeMap(m map[string]string) Option {
 	return func(c *config) { c.typeMap = m }
+}
+
+// WithFilter sets a filter function that controls which events are bridged.
+// Events for which the filter returns false are silently skipped.
+func WithFilter(f FilterFunc) Option {
+	return func(c *config) { c.filter = f }
+}
+
+// WithAllowedTypes sets a filter that only allows the specified event types.
+func WithAllowedTypes(types ...string) Option {
+	allowed := make(map[string]bool, len(types))
+	for _, t := range types {
+		allowed[t] = true
+	}
+	return WithFilter(func(eventType string) bool {
+		return allowed[eventType]
+	})
 }
 
 // EventToCloudEvent converts an OJS Event to a CloudEvent.
@@ -190,4 +213,49 @@ func resolveJobType(ceType string, cfg config) (string, error) {
 	}
 
 	return "", fmt.Errorf("bridge: cannot resolve OJS job type from CloudEvent type %q (no mapping and no recognized prefix)", ceType)
+}
+
+// FilterEvents converts a batch of OJS Events to CloudEvents, applying the filter
+// to skip events that don't match. Useful for selectively bridging only specific
+// event types (e.g., only "job.completed" and "job.failed").
+func FilterEvents(events []ojs.Event, opts ...Option) ([]cloudevents.Event, error) {
+	cfg := defaults()
+	for _, o := range opts {
+		o(&cfg)
+	}
+
+	var result []cloudevents.Event
+	for _, evt := range events {
+		if cfg.filter != nil && !cfg.filter(evt.Type) {
+			continue
+		}
+		ce, err := EventToCloudEvent(evt, opts...)
+		if err != nil {
+			return result, err
+		}
+		result = append(result, ce)
+	}
+	return result, nil
+}
+
+// FilterCloudEvents converts a batch of CloudEvents to OJS EnqueueRequests,
+// applying the filter to skip events that don't match.
+func FilterCloudEvents(events []cloudevents.Event, opts ...Option) ([]*EnqueueRequest, error) {
+	cfg := defaults()
+	for _, o := range opts {
+		o(&cfg)
+	}
+
+	var result []*EnqueueRequest
+	for _, ce := range events {
+		if cfg.filter != nil && !cfg.filter(ce.Type()) {
+			continue
+		}
+		req, err := CloudEventToJob(ce, opts...)
+		if err != nil {
+			return result, err
+		}
+		result = append(result, req)
+	}
+	return result, nil
 }
