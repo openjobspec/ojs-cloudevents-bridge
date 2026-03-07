@@ -11,3 +11,4 @@ lint:
 
 fmt:
 	gofmt -w .
+
