@@ -183,3 +183,4 @@ func TestRoundTrip_EventToCloudEventToJob(t *testing.T) {
 		t.Errorf("round-trip trigger_source = %v, want %q", req.Meta["trigger_source"], "ojs://test")
 	}
 }
+
