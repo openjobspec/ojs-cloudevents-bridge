@@ -259,3 +259,4 @@ func FilterCloudEvents(events []cloudevents.Event, opts ...Option) ([]*EnqueueRe
 	}
 	return result, nil
 }
+
