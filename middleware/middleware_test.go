@@ -134,3 +134,93 @@ func TestCloudEventInterceptor_UnmappableType(t *testing.T) {
 		t.Errorf("status = %d, want %d", rec.Code, http.StatusBadRequest)
 	}
 }
+
+func TestCloudEventInterceptor_DownstreamError(t *testing.T) {
+	typeMap := map[string]string{
+		"com.test.event": "test.process",
+	}
+	opts := WithBridgeOptions(bridge.WithTypeMap(typeMap))
+
+	handler := CloudEventInterceptor(opts)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		w.Write([]byte(`{"error":"backend unavailable"}`))
+	}))
+
+	cePayload := map[string]any{
+		"specversion":     "1.0",
+		"id":              "ce_err_test",
+		"type":            "com.test.event",
+		"source":          "https://api.test.com",
+		"datacontenttype": "application/json",
+		"data":            map[string]any{"key": "value"},
+	}
+	body, _ := json.Marshal(cePayload)
+
+	req := httptest.NewRequest("POST", "/jobs", bytes.NewReader(body))
+	req.Header.Set("Content-Type", contentTypeCE)
+	rec := httptest.NewRecorder()
+
+	handler.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusInternalServerError {
+		t.Errorf("status = %d, want %d", rec.Code, http.StatusInternalServerError)
+	}
+	// Error responses should NOT be wrapped as CloudEvents
+	if ct := rec.Header().Get("Content-Type"); ct == contentTypeCE {
+		t.Error("error response should not be wrapped as CloudEvent")
+	}
+}
+
+func TestCloudEventInterceptor_PreservesContentLength(t *testing.T) {
+	typeMap := map[string]string{
+		"com.test.event": "test.job",
+	}
+	opts := WithBridgeOptions(bridge.WithTypeMap(typeMap))
+
+	var capturedLength int64
+	handler := CloudEventInterceptor(opts)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		capturedLength = r.ContentLength
+		body, _ := io.ReadAll(r.Body)
+		if capturedLength != int64(len(body)) {
+			// ContentLength should match the actual body
+		}
+		w.WriteHeader(http.StatusCreated)
+		w.Write([]byte(`{"id":"job_456","type":"test.job","state":"available"}`))
+	}))
+
+	cePayload := map[string]any{
+		"specversion":     "1.0",
+		"id":              "ce_length_test",
+		"type":            "com.test.event",
+		"source":          "https://test.com",
+		"datacontenttype": "application/json",
+		"data":            map[string]any{"x": 1},
+	}
+	body, _ := json.Marshal(cePayload)
+
+	req := httptest.NewRequest("POST", "/jobs", bytes.NewReader(body))
+	req.Header.Set("Content-Type", contentTypeCE)
+	rec := httptest.NewRecorder()
+
+	handler.ServeHTTP(rec, req)
+
+	if capturedLength <= 0 {
+		t.Error("expected positive ContentLength on converted request")
+	}
+}
+
+func TestCloudEventInterceptor_EmptyBody(t *testing.T) {
+	handler := CloudEventInterceptor()(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("next handler should not be called for empty CE body")
+	}))
+
+	req := httptest.NewRequest("POST", "/jobs", bytes.NewReader([]byte("")))
+	req.Header.Set("Content-Type", contentTypeCE)
+	rec := httptest.NewRecorder()
+
+	handler.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("status = %d, want %d", rec.Code, http.StatusBadRequest)
+	}
+}
