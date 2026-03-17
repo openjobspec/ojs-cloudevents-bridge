@@ -1,4 +1,5 @@
 # ojs-cloudevents-bridge
+[![Stability: beta](https://img.shields.io/badge/stability-beta-yellow.svg)](https://github.com/openjobspec/openjobspec/blob/main/STABILITY.md)
 
 Bidirectional CloudEvents ↔ OJS mapping bridge for [Open Job Spec](https://github.com/openjobspec).
 
