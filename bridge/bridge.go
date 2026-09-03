@@ -2,11 +2,8 @@
 package bridge
 
 import (
-	"encoding/json"
 	"fmt"
-	"time"
 
-	cloudevents "github.com/cloudevents/sdk-go/v2/event"
 	ojs "github.com/openjobspec/ojs-go-sdk"
 )
 
@@ -18,11 +15,18 @@ const (
 	// when converting to OJS job types.
 	TriggerTypePrefix = "org.openjobspec.trigger."
 
-	// DefaultSource is the default source URI for generated CloudEvents.
+	// DefaultSource is retained only for external compatibility: earlier
+	// versions of this bridge used it as an implicit fallback source for
+	// EventToCloudEvent/JobToCloudEvent when no source was configured or
+	// available. Existing code that references bridge.DefaultSource
+	// directly still compiles, but the bridge itself no longer emits it
+	// implicitly -- a self-declared placeholder is not a normative
+	// CloudEvents producer identity (spec § 5.3: "The source URI MUST
+	// uniquely identify the OJS backend instance"). EventToCloudEvent and
+	// JobToCloudEvent instead require an explicit WithSource or (for
+	// EventToCloudEvent only) a non-empty upstream evt.Source, returning a
+	// clear error otherwise; see resolveSource.
 	DefaultSource = "ojs://default"
-
-	ceSpecVersion      = "1.0"
-	ceDataContentType  = "application/json"
 )
 
 // EnqueueRequest represents an OJS job enqueue request derived from a CloudEvent.
@@ -41,8 +45,17 @@ type Option func(*config)
 type FilterFunc func(eventType string) bool
 
 type config struct {
-	source     string
-	typePrefix string
+	source string
+	// sourceSet records whether WithSource was explicitly applied, so an
+	// explicit override can be distinguished from the zero-value default.
+	// resolveSource uses this to decide outbound source precedence.
+	sourceSet         bool
+	typePrefix        string
+	triggerTypePrefix string
+	eventID           *string
+	// eventIDResolver supplies an authoritative occurrence ID for each event
+	// selected by FilterEvents.
+	eventIDResolver func(ojs.Event) (string, error)
 	// typeMap maps CloudEvent types to OJS job types for trigger mode.
 	typeMap map[string]string
 	// filter controls which events are bridged. nil means bridge all.
@@ -51,19 +64,71 @@ type config struct {
 
 func defaults() config {
 	return config{
-		source:     DefaultSource,
-		typePrefix: DefaultTypePrefix,
+		typePrefix:        DefaultTypePrefix,
+		triggerTypePrefix: TriggerTypePrefix,
 	}
 }
 
-// WithSource sets the source URI for generated CloudEvents.
-func WithSource(source string) Option {
-	return func(c *config) { c.source = source }
+func applyOptions(opts ...Option) config {
+	cfg := defaults()
+	for _, opt := range opts {
+		opt(&cfg)
+	}
+	return cfg
 }
 
-// WithTypePrefix overrides the default type prefix.
+// WithSource sets the source URI for generated CloudEvents. It always takes
+// precedence over an upstream OJS event's own non-empty Source and over
+// DefaultSource: see resolveSource for the full outbound precedence order.
+func WithSource(source string) Option {
+	return func(c *config) {
+		c.source = source
+		c.sourceSet = true
+	}
+}
+
+// WithTypePrefix overrides the outbound CloudEvent type prefix used by
+// EventToCloudEvent and JobToCloudEvent. It does not affect inbound trigger
+// conversion; use WithTriggerTypePrefix for a custom trigger namespace.
 func WithTypePrefix(prefix string) Option {
 	return func(c *config) { c.typePrefix = prefix }
+}
+
+// WithTriggerTypePrefix overrides the inbound CloudEvent trigger prefix
+// stripped by CloudEventToJob and FilterCloudEvents. The default is
+// TriggerTypePrefix. An empty prefix disables implicit prefix stripping, so
+// only explicitly mapped CloudEvent types can be converted.
+func WithTriggerTypePrefix(prefix string) Option {
+	return func(c *config) { c.triggerTypePrefix = prefix }
+}
+
+// WithEventID sets the CloudEvent id for one outbound occurrence.
+//
+// The value is used verbatim and must be non-empty. Leading or trailing
+// whitespace is rejected because CloudEvents SetID trims it, and silently
+// accepting that normalization would break authoritative ID preservation.
+// Because a CloudEvent id identifies one occurrence, this option must not be
+// reused for a batch or a long-lived conversion path. FilterEvents rejects it
+// when more than one event would be converted.
+func WithEventID(id string) Option {
+	return func(c *config) {
+		c.eventID = &id
+		c.eventIDResolver = nil
+	}
+}
+
+// WithEventIDResolver supplies an authoritative CloudEvent occurrence ID for
+// each OJS Event selected by FilterEvents. The resolver is called in input
+// order and must return a non-empty ID. It is intended for batch conversion;
+// direct EventToCloudEvent and JobToCloudEvent calls require WithEventID.
+//
+// WithEventID and WithEventIDResolver are mutually exclusive; when both are
+// supplied, the last option wins.
+func WithEventIDResolver(resolver func(ojs.Event) (string, error)) Option {
+	return func(c *config) {
+		c.eventID = nil
+		c.eventIDResolver = resolver
+	}
 }
 
 // WithTypeMap sets an explicit CloudEvent type → OJS job type mapping table.
@@ -88,175 +153,25 @@ func WithAllowedTypes(types ...string) Option {
 	})
 }
 
-// EventToCloudEvent converts an OJS Event to a CloudEvent.
-// Mapping per spec § 5.1: type is prefixed, id/time/source/subject are direct mapped.
-func EventToCloudEvent(evt ojs.Event, opts ...Option) (cloudevents.Event, error) {
-	cfg := defaults()
-	for _, o := range opts {
-		o(&cfg)
-	}
-
-	ce := cloudevents.New(ceSpecVersion)
-	ce.SetType(cfg.typePrefix + evt.Type)
-	ce.SetSource(cfg.source)
-	ce.SetTime(evt.Time)
-	ce.SetSubject(evt.Subject)
-	ce.SetDataContentType(ceDataContentType)
-
-	if evt.Data != nil {
-		if err := ce.SetData(ceDataContentType, evt.Data); err != nil {
-			return ce, fmt.Errorf("bridge: failed to set CloudEvent data: %w", err)
+// resolveSource applies the outbound CloudEvent source precedence shared by
+// EventToCloudEvent and JobToCloudEvent: an explicit WithSource override
+// always wins; otherwise a non-empty upstream source (an ojs.Event's own
+// Source field) is preserved so the original producer identity survives the
+// bridge. Neither mapper may fabricate a source: upstreamSource is "" for
+// mappers with no upstream source concept at all (ojs.Job has no Source
+// field), so JobToCloudEvent always requires an explicit WithSource;
+// An explicit WithSource must itself be non-empty. EventToCloudEvent returns
+// an error when no valid explicit or upstream source is available, since
+// DefaultSource is no longer emitted implicitly (see its doc comment).
+func resolveSource(cfg config, upstreamSource string) (string, error) {
+	if cfg.sourceSet {
+		if cfg.source == "" {
+			return "", fmt.Errorf("bridge: authoritative CloudEvent source must not be empty")
 		}
+		return cfg.source, nil
 	}
-	return ce, nil
+	if upstreamSource != "" {
+		return upstreamSource, nil
+	}
+	return "", fmt.Errorf("bridge: authoritative CloudEvent source is required; supply WithSource or a non-empty upstream source")
 }
-
-// JobToCloudEvent converts an OJS Job to a CloudEvent representing a job lifecycle event.
-// The job's state is used to derive the event type (e.g., "completed" → "org.openjobspec.job.completed").
-func JobToCloudEvent(job ojs.Job, opts ...Option) (cloudevents.Event, error) {
-	cfg := defaults()
-	for _, o := range opts {
-		o(&cfg)
-	}
-
-	ce := cloudevents.New(ceSpecVersion)
-	ce.SetID(job.ID)
-	ce.SetType(cfg.typePrefix + "job." + string(job.State))
-	ce.SetSource(cfg.source)
-	ce.SetSubject(job.ID)
-	ce.SetDataContentType(ceDataContentType)
-
-	if job.CreatedAt != nil {
-		ce.SetTime(*job.CreatedAt)
-	} else {
-		ce.SetTime(time.Now().UTC())
-	}
-
-	data := map[string]any{
-		"job_type": job.Type,
-		"queue":    job.Queue,
-		"attempt":  job.Attempt,
-	}
-	if job.Args != nil {
-		data["args"] = map[string]any(job.Args)
-	}
-	if job.Meta != nil {
-		data["meta"] = job.Meta
-	}
-	if err := ce.SetData(ceDataContentType, data); err != nil {
-		return ce, fmt.Errorf("bridge: failed to set CloudEvent data: %w", err)
-	}
-	return ce, nil
-}
-
-// CloudEventToJob converts an incoming CloudEvent to an OJS EnqueueRequest.
-// Mapping per spec § 6.1: type is resolved via mapping table or prefix stripping,
-// data becomes args, CE metadata is stored in meta for traceability.
-func CloudEventToJob(ce cloudevents.Event, opts ...Option) (*EnqueueRequest, error) {
-	cfg := defaults()
-	for _, o := range opts {
-		o(&cfg)
-	}
-
-	// Resolve job type
-	jobType, err := resolveJobType(ce.Type(), cfg)
-	if err != nil {
-		return nil, err
-	}
-
-	// Extract args from data (pass-through mode)
-	var args map[string]any
-	if len(ce.Data()) > 0 {
-		if err := json.Unmarshal(ce.Data(), &args); err != nil {
-			return nil, fmt.Errorf("bridge: failed to unmarshal CloudEvent data: %w", err)
-		}
-	}
-
-	// Build traceability metadata per spec § 6.1
-	meta := map[string]any{
-		"trigger_event_id": ce.ID(),
-		"trigger_source":   ce.Source(),
-	}
-	if ce.Subject() != "" {
-		meta["trigger_subject"] = ce.Subject()
-	}
-	if !ce.Time().IsZero() {
-		meta["trigger_time"] = ce.Time().Format(time.RFC3339)
-	}
-
-	req := &EnqueueRequest{
-		Type:  jobType,
-		Args:  args,
-		Queue: ce.Subject(),
-		Meta:  meta,
-	}
-	return req, nil
-}
-
-// resolveJobType determines the OJS job type from a CloudEvent type.
-// Explicit mapping table takes precedence over prefix stripping (spec § 6.2).
-func resolveJobType(ceType string, cfg config) (string, error) {
-	if cfg.typeMap != nil {
-		if jt, ok := cfg.typeMap[ceType]; ok {
-			return jt, nil
-		}
-	}
-
-	// Try trigger prefix stripping
-	if len(ceType) > len(TriggerTypePrefix) && ceType[:len(TriggerTypePrefix)] == TriggerTypePrefix {
-		return ceType[len(TriggerTypePrefix):], nil
-	}
-
-	// Try configured prefix stripping
-	if len(ceType) > len(cfg.typePrefix) && ceType[:len(cfg.typePrefix)] == cfg.typePrefix {
-		return ceType[len(cfg.typePrefix):], nil
-	}
-
-	return "", fmt.Errorf("bridge: cannot resolve OJS job type from CloudEvent type %q (no mapping and no recognized prefix)", ceType)
-}
-
-// FilterEvents converts a batch of OJS Events to CloudEvents, applying the filter
-// to skip events that don't match. Useful for selectively bridging only specific
-// event types (e.g., only "job.completed" and "job.failed").
-func FilterEvents(events []ojs.Event, opts ...Option) ([]cloudevents.Event, error) {
-	cfg := defaults()
-	for _, o := range opts {
-		o(&cfg)
-	}
-
-	var result []cloudevents.Event
-	for _, evt := range events {
-		if cfg.filter != nil && !cfg.filter(evt.Type) {
-			continue
-		}
-		ce, err := EventToCloudEvent(evt, opts...)
-		if err != nil {
-			return result, err
-		}
-		result = append(result, ce)
-	}
-	return result, nil
-}
-
-// FilterCloudEvents converts a batch of CloudEvents to OJS EnqueueRequests,
-// applying the filter to skip events that don't match.
-func FilterCloudEvents(events []cloudevents.Event, opts ...Option) ([]*EnqueueRequest, error) {
-	cfg := defaults()
-	for _, o := range opts {
-		o(&cfg)
-	}
-
-	var result []*EnqueueRequest
-	for _, ce := range events {
-		if cfg.filter != nil && !cfg.filter(ce.Type()) {
-			continue
-		}
-		req, err := CloudEventToJob(ce, opts...)
-		if err != nil {
-			return result, err
-		}
-		result = append(result, req)
-	}
-	return result, nil
-}
-
