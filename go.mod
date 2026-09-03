@@ -4,7 +4,7 @@ go 1.24.0
 
 require (
 	github.com/cloudevents/sdk-go/v2 v2.15.2
-	github.com/openjobspec/ojs-go-sdk v0.0.0
+	github.com/openjobspec/ojs-go-sdk v0.5.0
 )
 
 require (
@@ -16,5 +16,3 @@ require (
 	github.com/pmezard/go-difflib v1.0.1-0.20181226105442-5d4384ee4fb2 // indirect
 	github.com/stretchr/testify v1.11.1 // indirect
 )
-
-replace github.com/openjobspec/ojs-go-sdk => ../ojs-go-sdk
