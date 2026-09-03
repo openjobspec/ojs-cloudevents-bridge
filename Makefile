@@ -1,14 +1,19 @@
-.PHONY: build test lint fmt
+.PHONY: build test lint fmt tidy-check
+
+GO ?= go
+GO_ENV := GOWORK=off GOFLAGS=-mod=readonly
 
 build:
-	go build ./...
+	$(GO_ENV) $(GO) build ./...
 
 test:
-	go test ./... -race -count=1
+	$(GO_ENV) $(GO) test ./... -race -count=1
 
 lint:
-	go vet ./...
+	$(GO_ENV) $(GO) vet ./...
 
 fmt:
 	gofmt -w .
 
+tidy-check:
+	GOWORK=off $(GO) mod tidy -diff
